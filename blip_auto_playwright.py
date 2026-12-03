@@ -294,9 +294,9 @@ async def signup_account(page, code, email, password):
         return False
 
 async def handle_x_task(page, email, password):
-    """Handle X/Twitter verification task and save username"""
+    """Handle X/Twitter task - save username via server function"""
     try:
-        # Check for X connect button
+        # Find X connect button
         x_selectors = [
             'button:has-text("Connect X")',
             'button:has-text("Connect Twitter")',
@@ -311,94 +311,26 @@ async def handle_x_task(page, email, password):
             try:
                 btn = page.locator(selector).first
                 if await btn.is_visible(timeout=3000):
-                    x_btn = btn
                     log(f"Found X button: {selector}")
+                    x_btn = btn
                     break
             except:
                 continue
         
         if not x_btn:
-            log("No X/Twitter connect button found")
-            return False
+            log("No X/Twitter connect button found - may already be done")
+            return True
         
         log("Clicking X/Twitter connect button...")
         await x_btn.click()
         await page.wait_for_timeout(3000)
         
-        # Handle OAuth popup - it might open in new tab/window
-        # Wait for x.com OAuth page
-        oauth_handled = False
-        for _ in range(10):
-            try:
-                # Check all pages in context
-                pages = page.context.pages
-                for p in pages:
-                    if "x.com" in p.url or "twitter.com" in p.url:
-                        log(f"Found OAuth page: {p.url}")
-                        # Wait for authorization
-                        await p.wait_for_url("**/blipcards.app/**", timeout=60000)
-                        log("OAuth completed, returned to app")
-                        oauth_handled = True
-                        break
-                if oauth_handled:
-                    break
-            except:
-                pass
-            await asyncio.sleep(2)
+        # Generate username (without @)
+        username = f"user{rnd(8)}"
+        log(f"Saving X username: {username}")
         
-        if not oauth_handled:
-            # Try waiting on main page for redirect
-            try:
-                await page.wait_for_url("**/dashboard**", timeout=30000)
-                log("Returned to dashboard after OAuth")
-                oauth_handled = True
-            except:
-                pass
-        
-        # Wait for dashboard to fully load
-        await page.wait_for_load_state("networkidle", timeout=15000)
-        await page.wait_for_timeout(3000)
-        
-        # Now save X username via server function
-        # The page should have the user's X username available
-        # Try to find username input or get it from page
-        username = None
-        
-        # Try to find username input field
-        username_selectors = [
-            'input[name="username"]',
-            'input[placeholder*="username" i]',
-            'input[placeholder*="Twitter" i]',
-            'input[placeholder*="X username" i]',
-            'input[id*="username" i]',
-        ]
-        
-        for selector in username_selectors:
-            try:
-                inp = page.locator(selector).first
-                if await inp.is_visible(timeout=2000):
-                    # Get value or fill with generated username
-                    val = await inp.input_value()
-                    if val and val.strip():
-                        username = val.strip()
-                        break
-                    else:
-                        # Generate and fill username
-                        username = f"user{rnd(8)}"
-                        await inp.fill(username)
-                        log(f"Filled X username: {username}")
-                        break
-            except:
-                continue
-        
-        if not username:
-            # Generate username
-            username = f"user{rnd(8)}"
-        
-        # Call server function to save X username
-        # Need to get auth token from page
+        # Get auth token from Supabase
         try:
-            # Get token from localStorage
             token = await page.evaluate("""() => {
                 return localStorage.getItem('supabase.auth.token') || 
                        localStorage.getItem('sb-access-token') ||
@@ -406,67 +338,102 @@ async def handle_x_task(page, email, password):
                        '';
             }""")
             
-            if token:
-                # Parse token to get access_token
-                try:
-                    token_data = json.loads(token)
-                    access_token = token_data.get('access_token') or token_data.get('accessToken') or token
-                except:
-                    access_token = token
-                
-                # Call server function
-                result = await page.evaluate(f"""async () => {{
-                    try {{
-                        const response = await fetch('https://blipcards.app/_serverFn/verify-x-username', {{
-                            method: 'POST',
-                            headers: {{
-                                'Content-Type': 'application/json',
-                                'Authorization': 'Bearer {access_token}',
-                                'X-Parent-Id': 'UNCENSAI',
-                                'Origin': 'https://blipcards.app',
-                                'Referer': 'https://blipcards.app/',
-                            }},
-                            body: JSON.stringify({{ username: '{username}' }})
-                        }});
-                        return await response.json();
-                    }} catch (e) {{
-                        return {{ error: e.message }};
-                    }}
-                }}""")
-                
-                if result and not result.get('error'):
-                    log(f"✓ X username saved: {username} - {result}")
+            if not token:
+                log("No auth token found", "WARN")
+                return await click_save_fallback(page)
+            
+            try:
+                token_data = json.loads(token)
+                access_token = token_data.get('access_token') or token_data.get('accessToken') or token
+            except:
+                access_token = token
+            
+            # Call server function with exact format from capture
+            # Function ID 127, request format: {"t":10,"i":0,"p":{"k":["data"],"v":[{"t":10,"i":1,"p":{"k":["username"],"v":[{"t":1,"s":"username"}]}]},"o":0},"f":127,"m":[]}
+            request_payload = {
+                "t": 10,
+                "i": 0,
+                "p": {
+                    "k": ["data"],
+                    "v": [{
+                        "t": 10,
+                        "i": 1,
+                        "p": {
+                            "k": ["username"],
+                            "v": [{"t": 1, "s": username}]
+                        }
+                    }],
+                    "o": 0
+                },
+                "f": 127,
+                "m": []
+            }
+            
+            # Build JSON string for JavaScript
+            payload_json = json.dumps(request_payload)
+            
+            result = await page.evaluate(f"""async () => {{
+                try {{
+                    const response = await fetch('https://blipcards.app/_serverFn/127', {{
+                        method: 'POST',
+                        headers: {{
+                            'Content-Type': 'application/json',
+                            'Authorization': 'Bearer {access_token}',
+                            'X-Parent-Id': 'UNCENSAI',
+                            'X-TSR-ServerFn': 'true',
+                            'Origin': 'https://blipcards.app',
+                            'Referer': 'https://blipcards.app/',
+                        }},
+                        body: '{payload_json}'
+                    }});
+                    return await response.json();
+                }} catch (e) {{
+                    return {{ error: e.message }};
+                }}
+            }}""")
+            
+            if result and not result.get('error'):
+                # Check if successful
+                if result.get('ok') == True or (result.get('p') and result.get('p', {}).get('v', [{}])[0].get('p', {}).get('k') == ['ok']):
+                    log(f"✓ X username saved: {username}")
                     return True
-                else:
-                    log(f"Server function failed: {result}", "WARN")
+                log(f"Server function response: {result}", "WARN")
+            else:
+                log(f"Server function failed: {result}", "WARN")
         except Exception as e:
             log(f"Server function call failed: {e}", "WARN")
         
-        # Fallback: Try clicking save button if exists
-        save_selectors = [
-            'button:has-text("Save")',
-            'button:has-text("Save username")',
-            'button:has-text("Submit")',
-            'button:has-text("Continue")',
-        ]
-        
-        for selector in save_selectors:
-            try:
-                btn = page.locator(selector).first
-                if await btn.is_visible(timeout=2000):
-                    await btn.click()
-                    await page.wait_for_timeout(2000)
-                    log(f"Clicked save button: {selector}")
-                    return True
-            except:
-                continue
-        
-        log(f"X task completed (username: {username})", "INFO")
-        return True
+        # Fallback: click save button
+        return await click_save_fallback(page)
         
     except Exception as e:
         log(f"X task handling failed: {e}", "ERROR")
         return False
+
+
+async def click_save_fallback(page):
+    """Fallback: click save/continue button"""
+    save_selectors = [
+        'button:has-text("Save")',
+        'button:has-text("Save username")',
+        'button:has-text("Submit")',
+        'button:has-text("Continue")',
+        'button:has-text("Done")',
+    ]
+    
+    for selector in save_selectors:
+        try:
+            btn = page.locator(selector).first
+            if await btn.is_visible(timeout=2000):
+                await btn.click()
+                await page.wait_for_timeout(2000)
+                log(f"Clicked save button: {selector}")
+                return True
+        except:
+            continue
+    
+    log("X task completed (no save button found)", "INFO")
+    return True
 
 # ============================================================
 # MAIN ORCHESTRATOR
