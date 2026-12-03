@@ -12,7 +12,10 @@ import string
 import sys
 import time
 import argparse
-from datetime import datetime, timezone
+import imaplib
+import email
+from email.utils import parsedate_to_datetime
+from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
 try:
@@ -37,13 +40,163 @@ UAS = [
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
 ]
 
+# Gmail IMAP for verification codes
+GMAIL_USER = ""  # Your Gmail address
+GMAIL_APP_PASS = ""  # Gmail App Password (not regular password)
+
 CODE_RE = re.compile(r"\b(\d{6})\b")
 TAG_RE = re.compile(r"<[^>]+>")
+
+# Code input field selectors
+CODE_SELECTORS = [
+    'input[type="text"][placeholder*="code" i]',
+    'input[placeholder*="code" i]',
+    'input[placeholder*="Code" i]',
+    'input[name*="code" i]',
+    'input[id*="code" i]',
+    'input[placeholder*="verification" i]',
+    'input[placeholder*="Verification" i]',
+]
+
+# Send code button selectors
+SEND_CODE_SELECTORS = [
+    'button:has-text("Send code")',
+    'button:has-text("Send Code")',
+    'button:has-text("Get code")',
+    'button:has-text("Get Code")',
+    'button:has-text("Send verification")',
+    'button:has-text("Send Verification")',
+]
 
 STATS = {"ok": 0, "fail": 0}
 DELAY = 6.0
 OUT_FILE = "accounts.txt"
 JSONL_FILE = "accounts.jsonl"
+
+# ============================================================
+# GMAIL IMAP FOR VERIFICATION CODES
+# ============================================================
+class GmailIMAP:
+    """Read verification codes from Gmail via IMAP"""
+    
+    def __init__(self, email_user, app_password):
+        self.email_user = email_user
+        self.app_password = app_password
+        self.imap = None
+    
+    def connect(self):
+        """Connect to Gmail IMAP"""
+        try:
+            self.imap = imaplib.IMAP4_SSL("imap.gmail.com", 993)
+            self.imap.login(self.email_user, self.app_password)
+            return True
+        except Exception as e:
+            log(f"IMAP connection failed: {e}", "ERROR")
+            return False
+    
+    def disconnect(self):
+        """Close IMAP connection"""
+        if self.imap:
+            try:
+                self.imap.close()
+                self.imap.logout()
+            except:
+                pass
+    
+    def wait_for_code(self, timeout=120, interval=5, since=None):
+        """
+        Wait for verification code from Blip Cards emails
+        since: datetime - only check emails after this time
+        """
+        if not self.connect():
+            return None
+        
+        try:
+            start_time = time.time()
+            end_time = start_time + timeout
+            
+            while time.time() < end_time:
+                try:
+                    # Search for unseen emails from Blip Cards
+                    self.imap.select("INBOX", readonly=True)
+                    
+                    # Search for unread emails from blipcards
+                    search_criteria = '(UNSEEN FROM "blipcards" OR FROM "blipcards.app" OR SUBJECT "verify" OR SUBJECT "verification" OR SUBJECT "code")'
+                    typ, data = self.imap.search(None, search_criteria)
+                    
+                    if typ == "OK" and data[0]:
+                        email_ids = data[0].split()
+                        # Get the latest email
+                        for email_id in reversed(email_ids[-5:]):
+                            typ, msg_data = self.imap.fetch(email_id, "(RFC822)")
+                            if typ != "OK":
+                                continue
+                            
+                            raw_email = msg_data[0][1]
+                            msg = email.message_from_bytes(raw_email)
+                            
+                            # Check email date
+                            email_date = msg.get("Date")
+                            if email_date:
+                                try:
+                                    email_dt = parsedate_to_datetime(email_date).replace(tzinfo=None)
+                                    if since and email_dt < since:
+                                        continue
+                                except:
+                                    pass
+                            
+                            # Extract code from email
+                            code = self._extract_code_from_email(msg)
+                            if code:
+                                # Mark as read
+                                self.imap.store(email_id, "+FLAGS", "\\Seen")
+                                return code
+                    
+                    log(f"  Waiting for verification code... ({int(end_time - time.time())}s left)")
+                    time.sleep(interval)
+                    
+                except Exception as e:
+                    log(f"IMAP search error: {e}", "WARN")
+                    time.sleep(interval)
+            
+            return None
+        finally:
+            self.disconnect()
+    
+    def _extract_code_from_email(self, msg):
+        """Extract 6-digit code from email"""
+        body = ""
+        
+        if msg.is_multipart():
+            for part in msg.walk():
+                if part.get_content_type() in ["text/plain", "text/html"]:
+                    try:
+                        payload = part.get_payload(decode=True)
+                        if payload:
+                            body += payload.decode("utf-8", errors="ignore")
+                    except:
+                        pass
+        else:
+            try:
+                payload = msg.get_payload(decode=True)
+                if payload:
+                    body = payload.decode("utf-8", errors="ignore")
+            except:
+                pass
+        
+        # Also check subject
+        subject = msg.get("Subject", "")
+        body = subject + " " + body
+        
+        # Find 6-digit code
+        match = re.search(r"\b(\d{6})\b", body)
+        if match:
+            code = match.group(1)
+            # Basic validation - not all same digits
+            if len(set(code)) > 1:
+                return code
+        return None
+
 
 # ============================================================
 # UTILITIES
@@ -204,8 +357,29 @@ async def dump_page_info(page, prefix="debug"):
     except:
         pass
 
+async def wait_for_verification_code(email_user, app_password, timeout=120):
+    """Wait for 6-digit verification code via Gmail IMAP"""
+    if not GMAIL_USER or not GMAIL_APP_PASS:
+        log("Gmail credentials not configured, skipping email code wait", "WARN")
+        return None
+    
+    log(f"Waiting for verification code via Gmail IMAP...")
+    imap = GmailIMAP(GMAIL_USER, GMAIL_APP_PASS)
+    
+    # Time since script started - only look for codes after this
+    since = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(minutes=2)
+    
+    code = imap.wait_for_code(timeout=timeout, interval=5, since=since)
+    
+    if code:
+        log(f"Got verification code: {code}")
+        return code
+    else:
+        log("Timeout waiting for verification code", "ERROR")
+        return None
+
+
 # ============================================================
-# MAIN SIGNUP FLOW
 # ============================================================
 async def signup_account(page, code, email, password):
     """Complete signup flow using Playwright"""
@@ -252,7 +426,31 @@ async def signup_account(page, code, email, password):
             return False
         await page.wait_for_timeout(500)
 
-        # Step 3: Fill password
+        # Step 3: Click "Send code" button
+        log("Clicking Send code button...")
+        clicked = await wait_and_click(page, SEND_CODE_SELECTORS, timeout=10000, description="Send code")
+        if not clicked:
+            await dump_page_info(page, "send_code_not_found")
+            log("Send code button not found", "WARN")
+        else:
+            log("Clicked Send code button")
+            await page.wait_for_timeout(3000)
+
+        # Step 4: Wait for verification code via Gmail IMAP
+        code = await wait_for_verification_code(GMAIL_USER, GMAIL_APP_PASS, timeout=120)
+        if code:
+            log(f"Filling verification code: {code}")
+            filled = await wait_and_fill(page, CODE_SELECTORS, code, timeout=15000, description="verification code")
+            if not filled:
+                await dump_page_info(page, "code_not_found")
+                log("Code input field not found", "ERROR")
+                return False
+            await page.wait_for_timeout(500)
+        else:
+            log("Could not get verification code", "ERROR")
+            return False
+
+        # Step 5: Fill password
         log("Filling password...")
         filled = await wait_and_fill(page, PASSWORD_SELECTORS, password, timeout=10000, description="password")
         if not filled:
@@ -261,7 +459,7 @@ async def signup_account(page, code, email, password):
             return False
         await page.wait_for_timeout(500)
 
-        # Step 4: Submit
+        # Step 6: Submit
         log("Clicking submit...")
         clicked = await wait_and_click(page, SUBMIT_SELECTORS, timeout=10000, description="Submit button")
         if not clicked:
