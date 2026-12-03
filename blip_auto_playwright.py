@@ -41,8 +41,27 @@ UAS = [
 ]
 
 # Gmail IMAP for verification codes
-GMAIL_USER = ""  # Your Gmail address
-GMAIL_APP_PASS = ""  # Gmail App Password (not regular password)
+# Gmail IMAP for verification codes
+GMAIL_USER = ""
+GMAIL_APP_PASS = ""
+
+# Load Gmail credentials from mail_config.json
+def load_mail_config():
+    global GMAIL_USER, GMAIL_APP_PASS
+    try:
+        import os
+        config_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mail_config.json")
+        if os.path.exists(config_path):
+            with open(config_path) as f:
+                config = json.load(f)
+                globals()['GMAIL_USER'] = config.get("gmail", "")
+                globals()['GMAIL_APP_PASS'] = config.get("app_pass", "")
+                log(f"Loaded Gmail credentials from mail_config.json: {GMAIL_USER}")
+    except Exception as e:
+        log(f"Could not load mail_config.json: {e}", "WARN")
+
+# Call on import
+load_mail_config()
 
 CODE_RE = re.compile(r"\b(\d{6})\b")
 TAG_RE = re.compile(r"<[^>]+>")
