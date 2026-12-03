@@ -426,17 +426,35 @@ async def signup_account(page, code, email, password):
             return False
         await page.wait_for_timeout(500)
 
-        # Step 3: Click "Send code" button
-        log("Clicking Send code button...")
-        clicked = await wait_and_click(page, SEND_CODE_SELECTORS, timeout=10000, description="Send code")
-        if not clicked:
-            await dump_page_info(page, "send_code_not_found")
-            log("Send code button not found", "WARN")
-        else:
-            log("Clicked Send code button")
-            await page.wait_for_timeout(3000)
+        # Step 3: Fill password
+        log("Filling password...")
+        filled = await wait_and_fill(page, PASSWORD_SELECTORS, password, timeout=10000, description="password")
+        if not filled:
+            await dump_page_info(page, "password_not_found")
+            log("Password field not found", "ERROR")
+            return False
+        await page.wait_for_timeout(500)
 
-        # Step 4: Wait for verification code via Gmail IMAP
+        # Step 4: Click "Join whitelist" - this triggers code field to appear
+        log("Clicking Join whitelist...")
+        clicked = await wait_and_click(page, JOIN_SELECTORS, timeout=10000, description="Join button")
+        if not clicked:
+            await dump_page_info(page, "join_not_found")
+            log("Join button not found", "ERROR")
+            return False
+        log("Clicked Join whitelist")
+        await page.wait_for_timeout(3000)
+        await dump_page_info(page, "after_join_click")
+
+        # Step 5: Wait for code field to appear, then wait for code via Gmail IMAP
+        log("Waiting for code field to appear...")
+        code_field = await wait_for_element(page, CODE_SELECTORS, timeout=10000, description="code field")
+        if not code_field:
+            await dump_page_info(page, "code_field_not_appeared")
+            log("Code field did not appear after clicking Join", "ERROR")
+            return False
+        
+        log("Code field appeared, waiting for verification code via Gmail IMAP...")
         code = await wait_for_verification_code(GMAIL_USER, GMAIL_APP_PASS, timeout=120)
         if code:
             log(f"Filling verification code: {code}")
@@ -449,15 +467,6 @@ async def signup_account(page, code, email, password):
         else:
             log("Could not get verification code", "ERROR")
             return False
-
-        # Step 5: Fill password
-        log("Filling password...")
-        filled = await wait_and_fill(page, PASSWORD_SELECTORS, password, timeout=10000, description="password")
-        if not filled:
-            await dump_page_info(page, "password_not_found")
-            log("Password field not found", "ERROR")
-            return False
-        await page.wait_for_timeout(500)
 
         # Step 6: Submit
         log("Clicking submit...")
