@@ -269,18 +269,25 @@ async def signup_account(page, code, email, password):
             log("Submit button not found", "ERROR")
             return False
 
-        # Wait for signup to complete
+        # Wait for signup to complete - MUST reach dashboard
         log("Waiting for signup completion...")
+        signup_completed = False
         try:
             await page.wait_for_url("**/dashboard**", timeout=45000)
             await page.wait_for_timeout(3000)
+            signup_completed = True
         except:
             # Check if we're already on dashboard
             if "dashboard" in page.url or await page.locator('text="Dashboard"').is_visible(timeout=5000):
                 log("Already on dashboard")
+                signup_completed = True
             else:
-                log(f"Signup may not have completed. Current URL: {page.url}", "WARN")
-                await dump_page_info(page, "signup_complete")
+                log(f"Signup did not complete - dashboard not reached. Current URL: {page.url}", "ERROR")
+                await dump_page_info(page, "signup_failed")
+        
+        if not signup_completed:
+            log("Signup incomplete - dashboard not reached", "ERROR")
+            return False
 
         # Check for X/Twitter task (pass email/password for username generation)
         await handle_x_task(page, email, password)
