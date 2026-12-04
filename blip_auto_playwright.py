@@ -14,6 +14,7 @@ import time
 import argparse
 import imaplib
 import email
+import hashlib
 from email.utils import parsedate_to_datetime
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
@@ -213,9 +214,170 @@ class GmailIMAP:
 
 
 # ============================================================
+# ALTCHA SOLVER (Proof-of-Work CAPTCHA)
+# ============================================================
+class AltchaSolver:
+    """Solve Altcha proof-of-work CAPTCHA (SHA-256)"""
+    
+    @staticmethod
+    def solve_challenge(challenge, algorithm, maxnumber, salt):
+        """
+        Solve Altcha proof-of-work challenge
+        Returns the solved number (nonce) or None if failed
+        """
+        if algorithm.upper() != "SHA-256":
+            log(f"Unsupported algorithm: {algorithm}", "ERROR")
+            return None
+        
+        # The challenge format: find nonce such that 
+        # SHA256(challenge + salt + nonce) has enough leading zeros
+        # The "challenge" in Altcha is actually the target hash prefix
+        # We need to find nonce such that SHA256(salt + nonce) starts with challenge
+        
+        # The challenge is the target hash prefix we need to match
+        # Actually in Altcha: find nonce such that hash(salt + nonce) starts with challenge
+        # But the challenge string itself IS the target prefix
+        
+        # Let's decode the challenge - it's the target hash prefix
+        target_prefix = challenge
+        max_nonce = maxnumber
+        
+        log(f"Solving Altcha: target={target_prefix[:20]}..., salt={salt[:20]}..., max_nonce={max_nonce}")
+        
+        # Try nonces from 0 to maxnumber
+        for nonce in range(max_nonce + 1):
+            # Create the string to hash: salt + nonce
+            data = salt + str(nonce)
+            hash_result = hashlib.sha256(data.encode()).hexdigest()
+            
+            # Check if hash starts with the target prefix
+            if hash_result.startswith(target_prefix):
+                log(f"✓ Altcha solved: nonce={nonce}, hash={hash_result[:32]}...")
+                return nonce
+            
+            # Progress logging
+            if nonce % 10000 == 0 and nonce > 0:
+                elapsed = time.time() - start_time if 'start_time' in locals() else 0
+                log(f"  Progress: {nonce}/{max_nonce} ({100*nonce/maxnumber:.1f}%)")
+        
+        log("Altcha solve failed: max nonce reached", "ERROR")
+        return None
+    
+    @staticmethod
+    async def solve_from_page(page):
+        """
+        Solve Altcha challenge from the page
+        Fetches challenge from server, solves it, submits solution
+        """
+        try:
+            # Get the Altcha widget element
+            # The Altcha widget is typically in a div with class "altcha" or similar
+            # Look for the hidden input that stores the challenge data
+            
+            # Wait for Altcha widget to load
+            await asyncio.sleep(2)
+            
+            # Try to get challenge data from the page
+            challenge_data = await page.evaluate("""() => {
+                // Look for Altcha widget
+                const widget = document.querySelector('altcha-widget, .altcha-widget, [altcha]');
+                if (widget) {
+                    return {
+                        challenge: widget.getAttribute('challenge'),
+                        algorithm: widget.getAttribute('algorithm'),
+                        maxnumber: widget.getAttribute('maxnumber'),
+                        salt: widget.getAttribute('salt'),
+                        signature: widget.getAttribute('signature')
+                    };
+                }
+                // Try to find in scripts
+                const scripts = document.querySelectorAll('script');
+                for (const script of scripts) {
+                    if (script.textContent && script.textContent.includes('altcha')) {
+                        return { scriptContent: script.textContent.substring(0, 5000) };
+                    }
+                }
+                return null;
+            }""")
+            
+            if not challenge_data:
+                log("Could not find Altcha widget on page", "WARN")
+                return False
+            
+            if 'scriptContent' in challenge_data:
+                # Try to extract from script content
+                content = challenge_data['scriptContent']
+                log(f"Found Altcha in script, parsing...")
+                # Try to extract challenge parameters from script
+                import re
+                challenge_match = re.search(r'challenge["\s:=]+([a-f0-9]+)', challenge_data['scriptContent'])
+                salt_match = re.search(r'salt["\s:=]+([a-f0-9?]+)', challenge_data['scriptContent'])
+                maxnum_match = re.search(r'maxnumber["\s:=]+(\d+)', challenge_data['scriptContent'])
+                algo_match = re.search(r'algorithm["\s:=]+([A-Z0-9-]+)', challenge_data['scriptContent'])
+                
+                if challenge_match:
+                    challenge = challenge_match.group(1)
+                    salt = salt_match.group(1) if salt_match else ""
+                    maxnumber = int(maxnum_match.group(1)) if maxnum_match else 100000
+                    algorithm = algo_match.group(1) if algo_match else "SHA-256"
+                    
+                    log(f"Extracted: challenge={challenge[:20]}..., salt={salt[:20]}..., maxnumber={maxnumber}")
+                    
+                    solver = AltchaSolver()
+                    nonce = solver.solve_challenge(challenge, algorithm, maxnumber, salt)
+                    
+                    if nonce is not None:
+                        # Submit the solution
+                        # The Altcha widget typically has a hidden input for the solution
+                        await page.evaluate(f"""
+                            (() => {{
+                                const widget = document.querySelector('altcha-widget, .altcha-widget, [altcha]');
+                                if (widget) {{
+                                    widget.setAttribute('nonce', '{nonce}');
+                                    widget.dispatchEvent(new CustomEvent('altcha-solved', { detail: { nonce: '{nonce}' } }));
+                                }}
+                            }})()
+                        """)
+                        log(f"Submitted Altcha solution: nonce={nonce}")
+                        return True
+                return False
+            
+            if challenge_data and challenge_data.get('challenge'):
+                challenge = challenge_data['challenge']
+                algorithm = challenge_data.get('algorithm', 'SHA-256')
+                maxnumber = int(challenge_data.get('maxnumber', 100000))
+                salt = challenge_data.get('salt', '')
+                signature = challenge_data.get('signature', '')
+                
+                log(f"Solving Altcha: challenge={challenge[:20]}..., maxnumber={maxnumber}")
+                
+                solver = AltchaSolver()
+                start_time = time.time()
+                nonce = solver.solve_challenge(challenge_data['challenge'], algorithm, maxnumber, salt)
+                
+                if nonce is not None:
+                    # Submit the solution
+                    await page.evaluate(f"""
+                        (() => {{
+                            const widget = document.querySelector('altcha-widget, .altcha-widget, [altcha]');
+                            if (widget) {{
+                                widget.setAttribute('nonce', '{nonce}');
+                                widget.dispatchEvent(new CustomEvent('altcha-solved', { detail: { nonce: '{nonce}' } }));
+                            }}
+                        }})()
+                    """)
+                    log(f"Submitted Altcha solution: nonce={nonce}")
+                    return True
+            
+            return False
+        except Exception as e:
+            log(f"Altcha solve error: {e}", "ERROR")
+            return False
+
+
+# ============================================================
 # UTILITIES
 # ============================================================
-def log(msg, level="INFO"):
     timestamp = datetime.now().strftime("%H:%M:%S")
     print(f"[{timestamp}] [{level}] {msg}", flush=True)
 
