@@ -267,7 +267,7 @@ class AltchaSolver:
     async def solve_from_page(page):
         """
         Solve Altcha challenge from the page
-        Fetches challenge from server, solves it, submits solution
+        Clicks the widget to start proof-of-work, waits for completion
         """
         try:
             log("Looking for Altcha CAPTCHA...")
@@ -289,110 +289,60 @@ class AltchaSolver:
                     except:
                         continue
             
-            # If still not found, try to get challenge from network
             if not widget:
-                log("Widget not found in DOM, trying to intercept challenge from network...")
-                # Try to get challenge from the server function directly
-                # Based on capture, function ID 127 returns the challenge
-                challenge_data = await page.evaluate("""async () => {
-                    try {
-                        // Try to call the server function directly
-                        const response = await fetch('https://blipcards.app/_serverFn/127', {
-                            method: 'POST',
-                            headers: {
-                                'Content-Type': 'application/json',
-                                'X-Parent-Id': 'UNCENSAI',
-                                'X-TSR-ServerFn': 'true',
-                                'Origin': 'https://blipcards.app',
-                                'Referer': 'https://blipcards.app/',
-                            },
-                            body: JSON.stringify({
-                                "t": 10,
-                                "i": 0,
-                                "p": {
-                                    "k": ["data"],
-                                    "v": [{
-                                        "t": 10,
-                                        "i": 2,
-                                        "p": {
-                                            "k": ["algorithm", "challenge", "maxnumber", "salt", "signature"],
-                                            "v": [
-                                                {"t": 1, "s": "SHA-256"},
-                                                {"t": 1, "s": ""},
-                                                {"t": 0, "s": 100000},
-                                                {"t": 1, "s": ""},
-                                                {"t": 1, "s": ""}
-                                            ]
-                                        },
-                                        "o": 0
-                                    }],
-                                    "o": 0
-                                },
-                                "f": 127,
-                                "m": []
-                            });
-                        const result = await response.json();
-                        return result;
-                    } catch (e) {
-                        return { error: e.message };
-                    }
-                }""")
-                
-                if challenge_data and not challenge_data.get('error'):
-                    # Parse the response
-                    try:
-                        # The response format from capture: {t:10, i:0, p:{k:["result","error","context"],v:[{t:10,i:1,p:{k:["id","challenge"],v:[{t:1,s:"id"},{t:10,i:2,p:{k:["algorithm","challenge","maxnumber","salt","signature"],v:[...]}}]}}]}
-                        if challenge_data.get('p') and challenge_data['p'].get('v'):
-                            for item in challenge_data['p']['v']:
-                                if item.get('p') and item['p'].get('k') == ['id', 'challenge']:
-                                    challenge_v = item['p']['v']
-                                    if challenge_v and len(challenge_v) > 1 and challenge_v[1].get('p'):
-                                        challenge_data_inner = challenge_v[1]['p']
-                                        challenge = None
-                                        algorithm = 'SHA-256'
-                                        maxnumber = 100000
-                                        salt = ''
-                                        signature = ''
-                                        
-                                        for item2 in challenge_data_inner.get('v', []):
-                                            if item2.get('p') and item2['p'].get('k'):
-                                                k = item2['p']['k']
-                                                v = item2['p']['v']
-                                                if k == ['algorithm']:
-                                                    algorithm = v[0].get('s', 'SHA-256')
-                                                elif k == ['challenge']:
-                                                    challenge = v[0].get('s', '')
-                                                elif k == ['maxnumber']:
-                                                    maxnumber = int(v[0].get('s', 100000))
-                                                elif k == ['salt']:
-                                                    salt = v[0].get('s', '')
-                                                elif k == ['signature']:
-                                                    signature = v[0].get('s', '')
-                                        
-                                        if challenge:
-                                            log(f"Got challenge from server: {challenge[:20]}...")
-                                            solver = AltchaSolver()
-                                            nonce = solver.solve_challenge(challenge, algorithm, maxnumber, salt)
-                                            
-                                            if nonce is not None:
-                                                # Submit solution by setting nonce on widget
-                                                # Try to find widget and set nonce
-                                                await page.evaluate(
-            "(function(nonce) {"
-            "  const widget = document.querySelector('altcha-widget, .altcha-widget, [altcha]');"
-            "  if (widget) {"
-            "    widget.setAttribute('nonce', nonce);"
-            "    widget.dispatchEvent(new CustomEvent('altcha-solved', { detail: { nonce: nonce } }));"
-            "  }"
-            "})(nonce);"
-            "", nonce)
-                        log(f"✓ Altcha solved: nonce={nonce}")
-                        return True
-                    except Exception as e:
-                        log(f"Failed to parse challenge: {e}", "WARN")
+                # Try to find by more generic selectors
+                widget = await page.query_selector('[altcha], altcha-widget, .altcha, [class*="altcha"]')
             
-            # If all else fails, try to find widget in DOM and solve manually
-            log("Could not auto-solve Altcha, trying manual widget interaction...", "WARN")
+            if not widget:
+                log("Could not find Altcha widget on page", "ERROR")
+                await asyncio.sleep(2)
+                # Try one more time after waiting
+                widget = await page.query_selector('altcha-widget, .altcha-widget, [altcha], altcha')
+                if not widget:
+                    log("Could not find Altcha widget after waiting", "ERROR")
+                    return False
+            
+            log("Found Altcha widget, clicking to start proof-of-work...")
+            
+            # CLICK THE WIDGET to start proof-of-work
+            try:
+                await widget.click()
+                log("Clicked Altcha widget, waiting for proof-of-work to complete...")
+            except Exception as e:
+                log(f"Failed to click widget: {e}", "ERROR")
+                return False
+            
+            # Wait for proof-of-work to complete
+            # The widget will set a nonce attribute or dispatch 'altcha-solved' event when done
+            max_wait = 60  # seconds
+            start_time = time.time()
+            
+            while time.time() - start_time < max_wait:
+                # Check if widget has nonce attribute set
+                nonce = await widget.get_attribute('nonce')
+                if nonce and nonce.strip():
+                    log(f"✓ Altcha completed: nonce={nonce}")
+                    return True
+                
+                # Check for altcha-solved event by checking if widget has data-state="verified"
+                state = await widget.get_attribute('data-state')
+                if state == 'verified' or state == 'completed':
+                    log("✓ Altcha completed (verified state)")
+                    return True
+                
+                # Check if widget has class indicating completion
+                class_attr = await widget.get_attribute('class')
+                if class_attr and ('verified' in class_attr or 'completed' in class_attr):
+                    log("✓ Altcha completed (class indicates verified)")
+                    return True
+                
+                await asyncio.sleep(1)
+            
+            log("Altcha solve timeout", "ERROR")
+            return False
+            
+        except Exception as e:
+            log(f"Altcha solve error: {e}", "ERROR")
             return False
             
         except Exception as e:
