@@ -272,34 +272,248 @@ class AltchaSolver:
         try:
             log("Looking for Altcha CAPTCHA...")
             
-            # Wait for Altcha widget to load
-            await asyncio.sleep(3)
+            # Wait longer for Altcha widget to load
+            await asyncio.sleep(5)
             
-            # Method 1: Try to find widget in main document
-            widget = await page.query_selector('altcha-widget, .altcha-widget, [altcha], altcha')
+            # Debug: dump page HTML for analysis
+            await dump_page_info(page, "captcha_debug")
+            
+            # Also check page content for altcha
+            page_html = await page.content()
+            if 'altcha' in page_html.lower():
+                log("Found 'altcha' in page HTML")
+            else:
+                log("WARNING: 'altcha' NOT found in page HTML", "WARN")
+            
+            # Check for altcha script
+            if 'altcha' in page_html.lower():
+                log("Found altcha reference in HTML")
+                # Try to find the widget script
+                altcha_scripts = await page.query_selector_all('script[src*="altcha"]')
+                if altcha_scripts:
+                    log(f"Found {len(altcha_scripts)} altcha script(s)")
+                    for script in altcha_scripts:
+                        src = await script.get_attribute('src')
+                        log(f"Altcha script: {src}")
+            else:
+                log("No altcha reference found in HTML", "WARN")
+            
+            # Method 1: Try to find widget in main document with multiple selectors
+            widget = None
+            selectors = [
+                'altcha-widget',
+                '.altcha-widget',
+                '[altcha]',
+                'altcha',
+                'altcha-form',
+                '.altcha',
+                '[class*="altcha"]',
+                'altcha-form',
+                'div[altcha]',
+            ]
+            
+            for selector in ['altcha-widget', '.altcha-widget', '[altcha]', 'altcha', 'altcha-form', '.altcha', '[class*="altcha"]', 'altcha-form', 'div[altcha]']:
+                try:
+                    widget = await page.query_selector(selector)
+                    if widget:
+                        log(f"Found Altcha widget with selector: {selector}")
+                        break
+                except:
+                    continue
+            
+            # Check iframes
             if not widget:
-                # Check iframes
                 frames = page.frames
                 for frame in frames:
                     try:
-                        widget = await frame.query_selector('altcha-widget, .altcha-widget, [altcha], altcha')
+                        for selector in ['altcha-widget', '.altcha-widget', '[altcha]', 'altcha', '.altcha', '[class*="altcha"]']:
+                            widget = await frame.query_selector(selector)
+                            if widget:
+                                log(f"Found Altcha widget in iframe with selector: {selector}")
+                                break
                         if widget:
-                            log("Found Altcha widget in iframe")
                             break
                     except:
                         continue
             
+            # Try shadow DOM
             if not widget:
-                # Try to find by more generic selectors
-                widget = await page.query_selector('[altcha], altcha-widget, .altcha, [class*="altcha"]')
+                try:
+                    widget = await page.evaluate("""() => {
+                        // Check shadow DOM
+                        const allElements = document.querySelectorAll('*');
+                        for (const el of allElements) {
+                            if (el.shadowRoot) {
+                                const widget = el.shadowRoot.querySelector('altcha-widget, .altcha-widget, [altcha], .altcha, [class*="altcha"]');
+                                if (widget) return widget;
+                            }
+                        }
+                        return null;
+                    }""")
+                if widget:
+                    log("Found Altcha widget in shadow DOM")
+            except:
+                pass
+            
+            # Try to find via Altcha script loading
+            if not widget:
+                log("Trying to find Altcha via script analysis...")
+                widget = await page.evaluate("""() => {
+                    // Check for Altcha in scripts
+                    const scripts = document.querySelectorAll('script');
+                    for (const script of scripts) {
+                        if (script.src && script.src.includes('altcha')) {
+                            return { type: 'script', src: script.src };
+                        }
+                    }
+                    // Check for altcha element
+                    const el = document.querySelector('altcha-widget, [altcha], altcha, .altcha-widget, .altcha, [class*="altcha"]');
+                    if (el) return el;
+                    // Check for iframe
+                    const iframes = document.querySelectorAll('iframe');
+                    for (const iframe of iframes) {
+                        try {
+                            const doc = iframe.contentDocument || iframe.contentWindow.document;
+                            if (doc) {
+                                const w = doc.querySelector('altcha-widget, [altcha], .altcha-widget, .altcha, [class*="altcha"]');
+                                if (w) return { type: 'iframe', element: w };
+                            }
+                        } catch (e) {}
+                    }
+                    return null;
+                }""")
+                if widget:
+                    log("Found Altcha via script analysis")
+            
+            # If still not found, try to get challenge from network
+            if not widget:
+                log("Widget not found in DOM, trying to intercept challenge from network...")
+                # Try to get challenge from the server function directly
+                # Based on capture, function ID 127 returns the challenge
+                challenge_data = await page.evaluate("""async () => {
+                    try {
+                        // Try to call the server function directly
+                        const response = await fetch('https://blipcards.app/_serverFn/127', {
+                            method: 'POST',
+                            headers: {
+                                'Content-Type': 'application/json',
+                                'X-Parent-Id': 'UNCENSAI',
+                                'X-TSR-ServerFn': 'true',
+                                'Origin': 'https://blipcards.app',
+                                'Referer': 'https://blipcards.app/',
+                            },
+                            body: JSON.stringify({
+                                "t": 10,
+                                "i": 0,
+                                "p": {
+                                    "k": ["data"],
+                                    "v": [{
+                                        "t": 10,
+                                        "i": 2,
+                                        "p": {
+                                            "k": ["algorithm", "challenge", "maxnumber", "salt", "signature"],
+                                            "v": [
+                                                {"t": 1, "s": "SHA-256"},
+                                                {"t": 1, "s": ""},
+                                                {"t": 0, "s": 100000},
+                                                {"t": 1, "s": ""},
+                                                {"t": 1, "s": ""}
+                                            ]
+                                        },
+                                        "o": 0
+                                    }],
+                                    "o": 0
+                                },
+                                "f": 127,
+                                "m": []
+                            });
+                        const result = await response.json();
+                        return result;
+                    } catch (e) {
+                        return { error: e.message };
+                    }
+                }""")
+                
+                if challenge_data and not challenge_data.get('error'):
+                    # Parse the response
+                    try:
+                        # The response format from capture: {t:10, i:0, p:{k:["result","error","context"],v:[{t:10,i:1,p:{k:["id","challenge"],v:[{t:1,s:"id"},{t:10,i:2,p:{k:["algorithm","challenge","maxnumber","salt","signature"],v:[...]}}]}}]}
+                        if challenge_data.get('p') and challenge_data['p'].get('v'):
+                            for item in challenge_data['p']['v']:
+                                if item.get('p') and item['p'].get('k') == ['id', 'challenge']:
+                                    challenge_v = item['p']['v']
+                                    if challenge_v and len(challenge_v) > 1 and challenge_v[1].get('p'):
+                                        challenge_data_inner = challenge_v[1]['p']
+                                        challenge = None
+                                        algorithm = 'SHA-256'
+                                        maxnumber = 100000
+                                        salt = ''
+                                        signature = ''
+                                        
+                                        for item2 in challenge_data_inner.get('v', []):
+                                            if item2.get('p') and item2['p'].get('k'):
+                                                k = item2['p']['k']
+                                                v = item2['p']['v']
+                                                if k == ['algorithm']:
+                                                    algorithm = v[0].get('s', 'SHA-256')
+                                                elif k == ['challenge']:
+                                                    challenge = v[0].get('s', '')
+                                                elif k == ['maxnumber']:
+                                                    maxnumber = int(v[0].get('s', 100000))
+                                                elif k == ['salt']:
+                                                    salt = v[0].get('s', '')
+                                                elif k == ['signature']:
+                                                    signature = v[0].get('s', '')
+                                        
+                                        if challenge:
+                                            log(f"Got challenge from server: {challenge[:20]}...")
+                                            solver = AltchaSolver()
+                                            nonce = solver.solve_challenge(challenge, algorithm, maxnumber, salt)
+                                            
+                                            if nonce is not None:
+                                                # Submit solution by setting nonce on widget
+                                                # Try to find widget and set nonce
+                                                await page.evaluate(f"""
+                                    (() => {{
+                                        const widget = document.querySelector('altcha-widget, .altcha-widget, [altcha], .altcha, [class*="altcha"]');
+                                        if (widget) {{
+                                            widget.setAttribute('nonce', '{nonce}');
+                                            widget.dispatchEvent(new CustomEvent('altcha-solved', {{ detail: {{ nonce: '{nonce}' }} }));
+                                        }}
+                                    }})()
+                                """)
+                        log(f"✓ Altcha solved: nonce={nonce}")
+                        return True
+                    except Exception as e:
+                        log(f"Failed to parse challenge: {e}", "WARN")
             
             if not widget:
                 log("Could not find Altcha widget on page", "ERROR")
-                await asyncio.sleep(2)
-                # Try one more time after waiting
-                widget = await page.query_selector('altcha-widget, .altcha-widget, [altcha], altcha')
+                # Try to wait a bit more and check again
+                await asyncio.sleep(5)
+                # Final attempt - check all elements
+                widget = await page.query_selector('altcha-widget, .altcha-widget, [altcha], altcha, .altcha, [class*="altcha"]')
                 if not widget:
-                    log("Could not find Altcha widget after waiting", "ERROR")
+                    # Try to find any element with altcha attribute
+                    widget = await page.evaluate("""() => {
+                        const all = document.querySelectorAll('*');
+                        for (const el of all) {
+                            if (el.hasAttribute('altcha') || 
+                                el.tagName.toLowerCase().includes('altcha') ||
+                                (el.className && el.className.toString().includes('altcha'))) {
+                                return el;
+                            }
+                            if (el.shadowRoot) {
+                                const w = el.shadowRoot.querySelector('[altcha], altcha-widget, .altcha-widget, .altcha, [class*="altcha"]');
+                                if (w) return w;
+                            }
+                        }
+                        return null;
+                    }""")
+                if widget:
+                    log("Found Altcha widget on final attempt")
+                else:
+                    log("Could not find Altcha widget on page", "ERROR")
                     return False
             
             log("Found Altcha widget, clicking to start proof-of-work...")
@@ -313,8 +527,7 @@ class AltchaSolver:
                 return False
             
             # Wait for proof-of-work to complete
-            # The widget will set a nonce attribute or dispatch 'altcha-solved' event when done
-            max_wait = 60  # seconds
+            max_wait = 90  # seconds
             start_time = time.time()
             
             while time.time() - start_time < max_wait:
@@ -336,13 +549,20 @@ class AltchaSolver:
                     log("✓ Altcha completed (class indicates verified)")
                     return True
                 
+                # Check if widget has a child input with the solution
+                try:
+                    solution_input = await widget.query_selector('input[type="hidden"][name="altcha"], input[name="altcha"]')
+                    if solution_input:
+                        nonce = await solution_input.get_attribute('value')
+                        if nonce:
+                            log(f"✓ Altcha completed via hidden input: nonce={nonce}")
+                            return True
+                except:
+                    pass
+                
                 await asyncio.sleep(1)
             
             log("Altcha solve timeout", "ERROR")
-            return False
-            
-        except Exception as e:
-            log(f"Altcha solve error: {e}", "ERROR")
             return False
             
         except Exception as e:
