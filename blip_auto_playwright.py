@@ -41,7 +41,6 @@ UAS = [
 ]
 
 # Gmail IMAP for verification codes
-# Gmail IMAP for verification codes
 GMAIL_USER = ""
 GMAIL_APP_PASS = ""
 
@@ -56,12 +55,8 @@ def load_mail_config():
                 config = json.load(f)
                 globals()['GMAIL_USER'] = config.get("gmail", "")
                 globals()['GMAIL_APP_PASS'] = config.get("app_pass", "")
-                log(f"Loaded Gmail credentials from mail_config.json: {GMAIL_USER}")
     except Exception as e:
-        log(f"Could not load mail_config.json: {e}", "WARN")
-
-# Call on import
-load_mail_config()
+        pass  # log not defined yet, just pass
 
 CODE_RE = re.compile(r"\b(\d{6})\b")
 TAG_RE = re.compile(r"<[^>]+>")
@@ -223,6 +218,9 @@ class GmailIMAP:
 def log(msg, level="INFO"):
     timestamp = datetime.now().strftime("%H:%M:%S")
     print(f"[{timestamp}] [{level}] {msg}", flush=True)
+
+# Call load_mail_config after log is defined
+load_mail_config()
 
 def rnd(n=10):
     return "".join(random.choices(string.ascii_lowercase + string.digits, k=n))
