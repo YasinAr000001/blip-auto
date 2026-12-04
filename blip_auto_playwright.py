@@ -579,22 +579,18 @@ async def signup_account(page, code, email, password):
         # Debug: dump page for analysis
         await dump_page_info(page, "page_load")
 
-        # Step 1: Click "Join whitelist" if present
-        log("Looking for Join button...")
-        clicked = await wait_and_click(page, JOIN_SELECTORS, timeout=10000, description="Join button")
-        if clicked:
-            log("Clicked Join button")
-            await page.wait_for_load_state("networkidle", timeout=15000)
-            await page.wait_for_timeout(3000)
-            await dump_page_info(page, "after_join_click")
-        else:
-            log("Join button not found, checking if already on form", "WARN")
-            # Check if email field is already visible
-            email_field = await wait_for_element(page, EMAIL_SELECTORS, timeout=5000, description="email field")
-            if not email_field:
-                await dump_page_info(page, "no_join_no_email")
-                log("No Join button and no email field found", "ERROR")
-                return False
+        # ============================================================
+        # STEP 1: SOLVE ALTCHA CAPTCHA FIRST (appears before any fields)
+        # ============================================================
+        log("Solving Altcha CAPTCHA...")
+        captcha_solved = await AltchaSolver.solve_from_page(page)
+        if not captcha_solved:
+            log("Altcha CAPTCHA solve failed", "ERROR")
+            await dump_page_info(page, "captcha_failed")
+            return False
+        log("✓ Altcha CAPTCHA solved")
+        await page.wait_for_timeout(2000)
+        await dump_page_info(page, "after_captcha")
 
         # Step 2: Fill email
         log("Filling email...")
@@ -614,7 +610,7 @@ async def signup_account(page, code, email, password):
             return False
         await page.wait_for_timeout(500)
 
-        # Step 4: Click "Join whitelist" - this triggers code field to appear
+        # Step 3: Click "Join whitelist" - this triggers code field to appear
         log("Clicking Join whitelist...")
         clicked = await wait_and_click(page, JOIN_SELECTORS, timeout=10000, description="Join button")
         if not clicked:
@@ -625,7 +621,7 @@ async def signup_account(page, code, email, password):
         await page.wait_for_timeout(3000)
         await dump_page_info(page, "after_join_click")
 
-        # Step 5: Wait for code field to appear, then wait for code via Gmail IMAP
+        # Step 4: Wait for code field to appear, then wait for code via Gmail IMAP
         log("Waiting for code field to appear...")
         code_field = await wait_for_element(page, CODE_SELECTORS, timeout=10000, description="code field")
         if not code_field:
@@ -647,7 +643,7 @@ async def signup_account(page, code, email, password):
             log("Could not get verification code", "ERROR")
             return False
 
-        # Step 6: Submit
+        # Step 5: Submit
         log("Clicking submit...")
         clicked = await wait_and_click(page, SUBMIT_SELECTORS, timeout=10000, description="Submit button")
         if not clicked:
